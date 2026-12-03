@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="20 0 640 190" width="640" height="190">
+  <path d="M 128 22 C 150 12 168 26 160 52 L 100 172 L 40 52 L 160 52" fill="none" stroke="#4d77cf" stroke-width="12" stroke-linejoin="round" stroke-linecap="round"/>
+  <line x1="88" y1="68" x2="88" y2="108" stroke="#4dabcf" stroke-width="6" stroke-linecap="round"/>
+  <line x1="112" y1="68" x2="112" y2="108" stroke="#4dabcf" stroke-width="6" stroke-linecap="round"/>
+  <text x="200" y="140" font-family="Helvetica Neue, Arial, sans-serif" font-size="110" font-weight="600" fill="#111827" letter-spacing="-2">nablum</text>
+</svg>
