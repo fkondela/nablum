@@ -1,6 +1,7 @@
 import copy
 import random
 from collections import Counter
+from itertools import islice
 from pathlib import Path
 import torch
 from torch import nn
@@ -13,6 +14,9 @@ from torchmetrics import ConfusionMatrix
 from mlxtend.plotting import plot_confusion_matrix
 from fastprogress.fastprogress import master_bar, progress_bar
 from fastprogress.core import format_time
+
+
+IMAGENET_STATS = ([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
 
 
 def get_image_files(path):
@@ -33,6 +37,8 @@ default_image_item_aug = (
     v2.Compose([v2.Resize(224), v2.RandomCrop(224), v2.RandomHorizontalFlip(), v2.RandomRotation(10)]),
     v2.Compose([v2.Resize(224), v2.CenterCrop(224)]),
 )
+
+imagenet_norm = v2.Normalize(*IMAGENET_STATS)
 
 
 def parent_label(p):
@@ -130,6 +136,16 @@ class Data:
                                   shuffle=False, **test_kwargs)
 
 
+def body_head(model):
+    if hasattr(model, 'encoder'):
+        rest = [m for name, m in model.named_children() if name != 'encoder']
+        return [model.encoder, nn.ModuleList(rest)]
+    children = list(model.children())
+    if len(children) < 2:
+        return [model]
+    return [nn.ModuleList(children[:-1]), children[-1]]
+
+
 def to_device(b, device):
     if isinstance(b, (list, tuple)):
         return type(b)(to_device(o, device) for o in b)
@@ -184,6 +200,26 @@ def first(b):
     return b[0] if torch.is_tensor(b) else b
 
 
+def forever(dl):
+    while True:
+        yield from dl
+
+
+class NBatches:
+    def __init__(self, dl, n):
+        self.dl, self.n = dl, n
+
+    def __len__(self):
+        return self.n
+
+    def __iter__(self):
+        return islice(forever(self.dl), self.n)
+
+
+class CancelFit(Exception):
+    pass
+
+
 class ProgressBar:
     def before_fit(self, learn):
         self.mb = master_bar(range(learn.epochs))
@@ -211,9 +247,58 @@ class ProgressBar:
         self.mb.update(self.done)
 
 
+class LRFinder:
+    def __init__(self, start_lr=1e-7, end_lr=10, num_it=100):
+        self.start_lr = start_lr
+        self.mult = (end_lr / start_lr) ** (1 / num_it)
+        self.num_it = num_it
+        self.avg = 0
+        self.lrs, self.losses = [], []
+
+    def before_fit(self, learn):
+        self.model_state = copy.deepcopy(learn.model.state_dict())
+        self.opt_state = copy.deepcopy(learn.optimizer.state_dict())
+        self.dl = learn.train_dl
+        learn.train_dl = NBatches(self.dl, self.num_it)
+        for g in learn.optimizer.param_groups:
+            g['lr'] = self.start_lr
+        self.sched = torch.optim.lr_scheduler.ExponentialLR(learn.optimizer, gamma=self.mult)
+
+    def after_batch(self, learn):
+        i = len(self.losses)
+        self.avg = 0.98 * self.avg + 0.02 * learn.loss.item()
+        loss = self.avg / (1 - 0.98 ** (i + 1))
+        self.lrs.append(self.sched.get_last_lr()[0])
+        self.losses.append(loss)
+        self.sched.step()
+        if i + 1 == self.num_it or loss > 4 * min(self.losses):
+            raise CancelFit()
+
+    def after_fit(self, learn):
+        learn.model.load_state_dict(self.model_state)
+        learn.optimizer.load_state_dict(self.opt_state)
+        learn.train_dl = self.dl
+
+
+class OneCycle:
+    def __init__(self, lr, pct_start=0.3):
+        self.lr = lr
+        self.pct_start = pct_start
+
+    def before_fit(self, learn):
+        self.sched = torch.optim.lr_scheduler.OneCycleLR(
+            learn.optimizer, max_lr=learn.group_lrs(self.lr),
+            total_steps=learn.epochs * len(learn.train_dl),
+            pct_start=self.pct_start)
+
+    def after_batch(self, learn):
+        self.sched.step()
+
+
 class Learner:
-    def __init__(self, model, data, loss_fn=nn.CrossEntropyLoss(), opt_fn=torch.optim.Adam,
-                 lr=0.001, metrics=(accuracy,), cbs=(), decode=decode_class, device=None):
+    def __init__(self, model, data, loss_fn=nn.CrossEntropyLoss(), opt_fn=torch.optim.AdamW,
+                 lr=0.001, metrics=(accuracy,), cbs=(), decode=decode_class, device=None,
+                 splitter=body_head, mixed_precision=False):
 
         if device is None:
             if torch.cuda.is_available():
@@ -234,7 +319,13 @@ class Learner:
         self.decode = decode
         self.opt_fn = opt_fn
         self.lr = lr
-        self.optimizer = self.opt_fn(self.model.parameters(), lr=self.lr)
+        self.groups = splitter(self.model)
+        self.optimizer = self.opt_fn([{'params': g.parameters()} for g in self.groups], lr=self.lr)
+
+        self.mixed_precision = mixed_precision and self.device == 'cuda'
+        bf16 = self.mixed_precision and torch.cuda.is_bf16_supported()
+        self.amp_dtype = torch.bfloat16 if bf16 else torch.float16
+        self.scaler = torch.amp.GradScaler('cuda', enabled=self.mixed_precision and not bf16)
 
         self.metrics = list(metrics)
         for m in self.metrics:
@@ -255,13 +346,15 @@ class Learner:
         if self.train_batch_tfms:
             self.X, self.y = self.train_batch_tfms(self.X, self.y)
         self.run_cbs('before_batch')
-        self.preds = self.model(self.X)
-        self.loss = self.loss_fn(self.preds, self.y)
+        with torch.autocast('cuda', dtype=self.amp_dtype, enabled=self.mixed_precision):
+            self.preds = self.model(self.X)
+            self.loss = self.loss_fn(self.preds, self.y)
         self.run_cbs('after_loss')
         self.optimizer.zero_grad()
-        self.loss.backward()
+        self.scaler.scale(self.loss).backward()
         self.run_cbs('before_step')
-        self.optimizer.step()
+        self.scaler.step(self.optimizer)
+        self.scaler.update()
         self.run_cbs('after_batch')
 
     def train_step(self):
@@ -307,71 +400,74 @@ class Learner:
                 scores[metric_name(m)] = maybe_item(m(preds, y))
         return scores
 
+    def group_lrs(self, lr):
+        n = len(self.groups)
+        if not isinstance(lr, slice):
+            return [lr] * n
+        if n == 1:
+            return [lr.stop]
+        return [lr.start * (lr.stop / lr.start) ** (k / (n - 1)) for k in range(n)]
+
+    def freeze(self):
+        for g in self.groups[:-1]:
+            for m in g.modules():
+                is_bn = isinstance(m, nn.modules.batchnorm._BatchNorm)
+                for p in m.parameters(recurse=False):
+                    p.requires_grad_(is_bn)
+
+    def unfreeze(self):
+        self.model.requires_grad_(True)
+
     def fit(self, epochs, lr=None):
-        if lr is not None:
-            self.optimizer.param_groups[0]['lr'] = lr
+        if lr is None:
+            lr = self.lr
+        for g, v in zip(self.optimizer.param_groups, self.group_lrs(lr)):
+            g['lr'] = v
 
         self.epochs = epochs
         self.run_cbs('before_fit')
-        for _ in range(epochs):
-            self.run_cbs('before_epoch')
-            start = timer()
-            row = {'train_loss': self.train_step()}
-            row.update(self.test_step())
-            for c in self.columns:
-                self.results[c].append(row[c])
-            self.seconds = timer() - start
-            self.run_cbs('after_epoch')
+        try:
+            for _ in range(epochs):
+                self.run_cbs('before_epoch')
+                start = timer()
+                row = {'train_loss': self.train_step()}
+                row.update(self.test_step())
+                for c in self.columns:
+                    self.results[c].append(row[c])
+                self.seconds = timer() - start
+                self.run_cbs('after_epoch')
+        except CancelFit:
+            pass
         self.run_cbs('after_fit')
         return self.results
 
+    def fit_one_cycle(self, epochs, lr=None, pct_start=0.3):
+        if lr is None:
+            lr = self.lr
+        cb = OneCycle(lr, pct_start)
+        self.cbs.append(cb)
+        self.fit(epochs)
+        self.cbs.remove(cb)
+        return self.results
+
+    def fine_tune(self, epochs, lr=None, freeze_epochs=1):
+        if lr is None:
+            lr = self.lr
+        self.freeze()
+        self.fit_one_cycle(freeze_epochs, lr, pct_start=0.99)
+        self.unfreeze()
+        return self.fit_one_cycle(epochs, slice(lr / 200, lr / 2))
+
     def lr_find(self, start_lr=1e-7, end_lr=10, num_it=100):
-        model_state = copy.deepcopy(self.model.state_dict())
-        opt_state = copy.deepcopy(self.optimizer.state_dict())
-        cbs, self.cbs = self.cbs, []
+        cb = LRFinder(start_lr, end_lr, num_it)
+        self.cbs.append(cb)
+        self.fit(1)
+        self.cbs.remove(cb)
 
-        try:
-            self.model.train()
-            if hasattr(self.model, 'reset'):
-                self.model.reset()
+        best = cb.losses.index(min(cb.losses))
+        suggestion = cb.lrs[best] / 10
 
-            mult = (end_lr / start_lr) ** (1 / num_it)
-            lr, avg, best = start_lr, 0, float('inf')
-            lrs, losses = [], []
-            batches = iter(self.train_dl)
-
-            for i in progress_bar(range(num_it), leave=False):
-                try:
-                    X, y = next(batches)
-                except StopIteration:
-                    batches = iter(self.train_dl)
-                    X, y = next(batches)
-
-                for g in self.optimizer.param_groups:
-                    g['lr'] = lr
-                self.one_batch(X, y)
-
-                avg = 0.98 * avg + 0.02 * self.loss.item()
-                loss = avg / (1 - 0.98 ** (i + 1))
-                lrs.append(lr)
-                losses.append(loss)
-
-                best = min(best, loss)
-                if loss > 4 * best:
-                    break
-                lr *= mult
-        finally:
-            self.model.load_state_dict(model_state)
-            self.optimizer.load_state_dict(opt_state)
-            self.cbs = cbs
-
-        lo, hi = num_it // 10, len(losses) - 5
-        if hi <= lo:
-            lo, hi = 0, len(losses) - 1
-        diffs = [losses[i + 1] - losses[i] for i in range(lo, hi)]
-        suggestion = lrs[lo + diffs.index(min(diffs))]
-
-        plt.plot(lrs, losses)
+        plt.plot(cb.lrs, cb.losses)
         plt.xscale('log')
         plt.xlabel('learning rate')
         plt.ylabel('loss')

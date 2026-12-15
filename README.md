@@ -21,13 +21,13 @@
 ## ∇ About Nablum
 Nablum is a training library built on top of PyTorch. It speeds up the whole process, from loading data to training, evaluation and prediction, and adds features that make training easier and more effective, while keeping direct access to PyTorch at every step.
 
-- **Less code, full control**: a few lines take you from raw data to a trained model. Everything underneath is plain PyTorch and easy to reach: data loaders, model, optimizer, the current batch and training results can all be inspected or changed directly.
-- **No limits on PyTorch**: datasets, data loaders, models, losses and optimizers are standard PyTorch objects. Anything PyTorch can do, you can still do directly.
-- **Works with any data**: images, segmentation masks, video, audio, tables, sequences or anything else. Every step, from finding items and reading inputs and targets to splitting and sampling, is a function you can replace, so data can come from any source and take any shape. Ready-made functions cover the common cases.
-- **Well-designed transforms**: loading and transforming data are separate steps. Item transforms act on input and target together, so an image and its mask always get the same rotation or flip; batch transforms run on the GPU; train and test have their own pipelines, with augmentation on training data only. Prediction reuses the test pipeline, so new data is prepared exactly like the test set.
+- **Less code, full control**: a few lines take you from raw data to a trained model. Data loaders, model, optimizer, the current batch and training results can all be inspected or changed directly.
+- **No limits on PyTorch**: datasets, data loaders, models, losses, optimizers and schedulers are standard PyTorch objects. Anything PyTorch can do, you can still do directly.
+- **Works with any data**: images, segmentation masks, video, audio, tables, sequences or anything else. Every step, from finding items and reading inputs and targets to splitting and sampling, is a function you can replace. Ready-made functions cover the common cases.
+- **Well-designed transforms**: item transforms act on input and target together, so an image and its mask always get the same rotation or flip; batch transforms run on the GPU; train and test have their own pipelines, with augmentation on training data only. Prediction reuses the test pipeline.
 - **Flexible metrics**: plain functions and stateful metric objects such as TorchMetrics work out of the box, and are computed correctly over the whole test set.
-- **Extensible training loop**: callbacks hook into eight stages of training, stateful models such as RNNs are reset automatically, and a custom training step only requires overriding a single method.
-- **Built-in tooling**: learning rate finder, live progress bar with time estimates, class-balanced sampling, prediction decoding, and model saving and loading, with more training features on the way.
+- **Extensible training loop**: callbacks hook into eight stages of training and can stop it at any point, stateful models such as RNNs are reset automatically, and a custom training step only requires overriding a single method.
+- **Modern training techniques**: learning rate finder, one-cycle schedule, discriminative learning rates, layer freezing and fine-tuning, AdamW and mixed precision, alongside a live progress bar, class-balanced sampling, prediction decoding, and model saving and loading.
 
 ---
 
@@ -40,18 +40,21 @@ pip install nablum
 ---
 
 ## 💻 Quick Start
-A folder of images with one subfolder per class, split into `train/` and `valid/`:
+A folder of images with one subfolder per class, split into `train/` and `valid/`, and a pretrained ResNet:
 
 ```python
-from torchvision.models import resnet18
-from nablum import Data, Learner, default_image_item_tfms
+from torch import nn
+from torchvision.models import resnet34
+from nablum import Data, Learner, default_image_item_tfms, imagenet_norm
 
-data = Data("my_dataset", item_tfms=default_image_item_tfms)
-model = resnet18(num_classes=len(data.train_ds.classes))
+data = Data("my_dataset", item_tfms=default_image_item_tfms, batch_tfms=imagenet_norm)
+
+model = resnet34(weights="DEFAULT")
+model.fc = nn.Linear(model.fc.in_features, len(data.train_ds.classes))   # new head for your classes
 
 learn = Learner(model, data)
 lr = learn.lr_find()
-learn.fit(5, lr=lr)
+learn.fine_tune(5, lr)
 
 learn.predict("cat.jpg")      # ('cat', 0.97)
 learn.save("model.pth")
@@ -63,12 +66,20 @@ epoch     train_loss  test_loss  accuracy  time
 1         0.2981      0.2512     0.9510    00:04
 ```
 
-Anything non-standard is one argument away:
+`fine_tune` is built from smaller steps, and each of them can be used on its own:
 
 ```python
-from torch import nn
+learn.fit_one_cycle(5, lr)                   # one-cycle learning rate schedule
+learn.freeze()                               # train only the head
+learn.unfreeze()                             # train the whole model
+learn.fit_one_cycle(5, slice(lr / 100, lr))  # lower learning rate for the body, higher for the head
+```
+
+The head is the last child module, and models with an `encoder` (such as `segmentation_models_pytorch`) are split into the encoder and the rest. Any other split is a `splitter` function away. The same goes for everything non-standard:
+
+```python
 from torchmetrics import F1Score
-from nablum import Data, Learner, random_split, default_image_item_aug, balanced_sampler
+from nablum import random_split, default_image_item_aug, balanced_sampler
 
 data = Data("my_dataset",
             y=lambda p: p.name.split("_")[0],          # label from the file name
@@ -78,7 +89,8 @@ data = Data("my_dataset",
 
 learn = Learner(model, data,
                 loss_fn=nn.CrossEntropyLoss(label_smoothing=0.1),
-                metrics=[F1Score(task="multiclass", num_classes=5)])
+                metrics=[F1Score(task="multiclass", num_classes=5)],
+                mixed_precision=True)                  # bf16 or fp16, picked for your GPU
 ```
 
 ---
