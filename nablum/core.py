@@ -446,8 +446,10 @@ class Learner:
             lr = self.lr
         cb = OneCycle(lr, pct_start)
         self.cbs.append(cb)
-        self.fit(epochs)
-        self.cbs.remove(cb)
+        try:
+            self.fit(epochs)
+        finally:
+            self.cbs.remove(cb)
         return self.results
 
     def fine_tune(self, epochs, lr=None, freeze_epochs=1):
@@ -461,11 +463,13 @@ class Learner:
     def lr_find(self, start_lr=1e-7, end_lr=10, num_it=100):
         cb = LRFinder(start_lr, end_lr, num_it)
         self.cbs.append(cb)
-        self.fit(1)
-        self.cbs.remove(cb)
+        try:
+            self.fit(1)
+        finally:
+            self.cbs.remove(cb)
 
-        best = cb.losses.index(min(cb.losses))
-        suggestion = cb.lrs[best] / 10
+        drops = torch.tensor(cb.losses[10:]).diff()
+        suggestion = cb.lrs[10 + drops.argmin().item()]
 
         plt.plot(cb.lrs, cb.losses)
         plt.xscale('log')
