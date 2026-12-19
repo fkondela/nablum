@@ -47,15 +47,22 @@ def parent_label(p):
 
 def folder_split(items):
     train = [p for p in items if p.parent.parent.name == 'train']
-    test = [p for p in items if p.parent.parent.name in ('valid', 'val', 'test')]
-    return train, test
+    valid = [p for p in items if p.parent.parent.name in ('valid', 'val')]
+    test = [p for p in items if p.parent.parent.name == 'test']
+    if not valid:
+        return train, test
+    return train, valid, test
 
 
-def random_split(pct=0.8, seed=42):
+def random_split(valid_pct=0.2, test_pct=0.0, seed=42):
     def split(items):
         items = random.Random(seed).sample(items, len(items))
-        n = int(len(items) * pct)
-        return items[:n], items[n:]
+        n_test = int(len(items) * test_pct)
+        n_valid = int(len(items) * valid_pct)
+        test = items[:n_test]
+        valid = items[n_test:n_test + n_valid]
+        train = items[n_test + n_valid:]
+        return (train, valid, test) if test else (train, valid)
     return split
 
 
@@ -108,32 +115,42 @@ class Data:
     def make_datasets(self):
         items = self.get_items(self.path)
 
-        train_items, test_items = self.split(items)
+        parts = self.split(items)
+        train_items, valid_items = parts[0], parts[1]
+        test_items = parts[2] if len(parts) > 2 else []
 
-        classes = sorted({self.y(p) for p in train_items + test_items}) if self.categorize else None
+        all_items = train_items + valid_items + test_items
+        classes = sorted({self.y(p) for p in all_items}) if self.categorize else None
 
         t = self.item_tfms
-        train_item, test_item = t if isinstance(t, tuple) else (t, t)
+        train_item, valid_item = t if isinstance(t, tuple) else (t, t)
         self.train_ds = ItemsDataset(train_items, self.x, self.y, classes, train_item)
-        self.test_ds = ItemsDataset(test_items, self.x, self.y, classes, test_item)
+        self.valid_ds = ItemsDataset(valid_items, self.x, self.y, classes, valid_item)
+        self.test_ds = ItemsDataset(test_items, self.x, self.y, classes, valid_item) if test_items else None
 
         t = self.batch_tfms
-        self.train_batch_tfms, self.test_batch_tfms = t if isinstance(t, tuple) else (t, t)
+        self.train_batch_tfms, self.valid_batch_tfms = t if isinstance(t, tuple) else (t, t)
 
     def make_dataloaders(self):
         kwargs = dict(self.dl_kwargs)
         for key in ('sampler', 'batch_sampler'):
             if callable(kwargs.get(key)):
                 kwargs[key] = kwargs[key](self.train_ds)
-        test_kwargs = {k: v for k, v in kwargs.items() if k not in ('sampler', 'batch_sampler')}
+        self.eval_kwargs = {k: v for k, v in kwargs.items() if k not in ('sampler', 'batch_sampler')}
 
         if 'batch_sampler' not in kwargs:
             kwargs['batch_size'] = self.batch_size
             kwargs['shuffle'] = 'sampler' not in kwargs
 
         self.train_dl = DataLoader(dataset=self.train_ds, **kwargs)
+        self.valid_dl = DataLoader(dataset=self.valid_ds, batch_size=self.batch_size,
+                                   shuffle=False, **self.eval_kwargs)
         self.test_dl = DataLoader(dataset=self.test_ds, batch_size=self.batch_size,
-                                  shuffle=False, **test_kwargs)
+                                  shuffle=False, **self.eval_kwargs) if self.test_ds else None
+
+    def make_test_dl(self, items):
+        ds = ItemsDataset(items, self.x, self.y, self.train_ds.classes, self.valid_ds.item_tfms)
+        return DataLoader(ds, batch_size=self.batch_size, shuffle=False, **self.eval_kwargs)
 
 
 def body_head(model):
@@ -295,6 +312,49 @@ class OneCycle:
         self.sched.step()
 
 
+def is_better(metric, value, best):
+    if best is None:
+        return True
+    if 'loss' in metric:
+        return value < best
+    return value > best
+
+
+class SaveBest:
+    def __init__(self, metric='valid_loss', path='best.pth'):
+        self.metric = metric
+        self.path = path
+        self.best = None
+
+    def after_epoch(self, learn):
+        value = learn.results[self.metric][-1]
+        if is_better(self.metric, value, self.best):
+            self.best = value
+            learn.save(self.path)
+
+    def after_fit(self, learn):
+        if self.best is not None:
+            learn.load(self.path)
+
+
+class EarlyStopping:
+    def __init__(self, metric='valid_loss', patience=3):
+        self.metric = metric
+        self.patience = patience
+        self.best = None
+        self.wait = 0
+
+    def after_epoch(self, learn):
+        value = learn.results[self.metric][-1]
+        if is_better(self.metric, value, self.best):
+            self.best = value
+            self.wait = 0
+        else:
+            self.wait += 1
+            if self.wait >= self.patience:
+                raise CancelFit()
+
+
 class Learner:
     def __init__(self, model, data, loss_fn=nn.CrossEntropyLoss(), opt_fn=torch.optim.AdamW,
                  lr=0.001, metrics=(accuracy,), cbs=(), decode=decode_class, device=None,
@@ -311,8 +371,8 @@ class Learner:
         self.model = model.to(self.device)
 
         self.data = data
-        self.train_dl, self.test_dl = data.train_dl, data.test_dl
-        self.train_batch_tfms, self.test_batch_tfms = data.train_batch_tfms, data.test_batch_tfms
+        self.train_dl, self.valid_dl = data.train_dl, data.valid_dl
+        self.train_batch_tfms, self.valid_batch_tfms = data.train_batch_tfms, data.valid_batch_tfms
         self.classes = data.train_ds.classes
 
         self.loss_fn = loss_fn
@@ -331,7 +391,7 @@ class Learner:
         for m in self.metrics:
             if hasattr(m, 'to'):
                 m.to(self.device)
-        self.columns = ['train_loss', 'test_loss'] + [metric_name(m) for m in self.metrics]
+        self.columns = ['train_loss', 'valid_loss'] + [metric_name(m) for m in self.metrics]
         self.results = {c: [] for c in self.columns}
         self.cbs = [ProgressBar()] + list(cbs)
 
@@ -367,27 +427,29 @@ class Learner:
             train_loss += self.loss.item()
         return train_loss / len(self.train_dl)
 
-    def get_preds(self):
+    def get_preds(self, dl=None):
+        if dl is None:
+            dl = self.valid_dl
         self.model.eval()
         if hasattr(self.model, 'reset'):
             self.model.reset()
         all_preds, all_y = [], []
         with torch.inference_mode():
-            for X, y in self.test_dl:
+            for X, y in dl:
                 X, y = to_device((X, y), self.device)
-                if self.test_batch_tfms:
-                    X, y = self.test_batch_tfms(X, y)
+                if self.valid_batch_tfms:
+                    X, y = self.valid_batch_tfms(X, y)
                 all_preds.append(self.model(X))
                 all_y.append(y)
         return all_preds, all_y
 
-    def test_step(self):
-        all_preds, all_y = self.get_preds()
+    def evaluate(self, dl=None):
+        all_preds, all_y = self.get_preds(dl)
 
-        test_loss = 0
+        valid_loss = 0
         for p, y in zip(all_preds, all_y):
-            test_loss += self.loss_fn(p, y).item()
-        scores = {'test_loss': test_loss / len(all_preds)}
+            valid_loss += self.loss_fn(p, y).item()
+        scores = {'valid_loss': valid_loss / len(all_preds)}
 
         for m in self.metrics:
             if hasattr(m, 'update'):
@@ -431,7 +493,7 @@ class Learner:
                 self.run_cbs('before_epoch')
                 start = timer()
                 row = {'train_loss': self.train_step()}
-                row.update(self.test_step())
+                row.update(self.evaluate())
                 for c in self.columns:
                     self.results[c].append(row[c])
                 self.seconds = timer() - start
@@ -458,7 +520,9 @@ class Learner:
         self.freeze()
         self.fit_one_cycle(freeze_epochs, lr, pct_start=0.99)
         self.unfreeze()
-        return self.fit_one_cycle(epochs, slice(lr / 200, lr / 2))
+        if not isinstance(lr, slice):
+            lr = slice(lr / 200, lr / 2)
+        return self.fit_one_cycle(epochs, lr)
 
     def lr_find(self, start_lr=1e-7, end_lr=10, num_it=100):
         cb = LRFinder(start_lr, end_lr, num_it)
@@ -468,8 +532,14 @@ class Learner:
         finally:
             self.cbs.remove(cb)
 
-        drops = torch.tensor(cb.losses[10:]).diff()
-        suggestion = cb.lrs[10 + drops.argmin().item()]
+        stairs = [1] * len(cb.losses)
+        for i in range(len(cb.losses)):
+            for j in range(i):
+                if cb.losses[i] < cb.losses[j]:
+                    stairs[i] = max(stairs[i], stairs[j] + 1)
+        end = stairs.index(max(stairs))
+        start = end - max(stairs)
+        suggestion = cb.lrs[(start + end) // 2]
 
         plt.plot(cb.lrs, cb.losses)
         plt.xscale('log')
@@ -480,7 +550,7 @@ class Learner:
         return suggestion
 
     def predict(self, path):
-        ds = self.data.test_ds
+        ds = self.data.valid_ds
         x = ds.x(path)
         if ds.item_tfms:
             x, _ = ds.item_tfms(x, None)
@@ -488,8 +558,8 @@ class Learner:
         self.model.eval()
         with torch.inference_mode():
             x = to_device(add_batch(x), self.device)
-            if self.test_batch_tfms:
-                x, _ = self.test_batch_tfms(x, None)
+            if self.valid_batch_tfms:
+                x, _ = self.valid_batch_tfms(x, None)
             preds = self.model(x)
             out = first(preds)
         return self.decode(out, self.classes)
@@ -500,8 +570,8 @@ class Learner:
     def load(self, path):
         self.model.load_state_dict(torch.load(path, map_location=self.device))
 
-    def confusion_matrix(self, **kwargs):
-        all_preds, all_y = self.get_preds()
+    def confusion_matrix(self, dl=None, **kwargs):
+        all_preds, all_y = self.get_preds(dl)
         preds, y = torch.cat(all_preds), torch.cat(all_y)
         confmat = ConfusionMatrix(num_classes=preds.shape[1], task="multiclass")
         confmat_tensor = confmat(preds=preds.argmax(dim=1).cpu(), target=y.cpu())
