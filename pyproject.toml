@@ -13,6 +13,7 @@ requires-python = ">=3.9"
 dependencies = [
     "torch>=2.3",
     "torchvision",
+    "numpy",
     "pillow",
     "matplotlib",
     "torchmetrics",

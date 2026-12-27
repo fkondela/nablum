@@ -23,11 +23,12 @@ Nablum is a training library built on top of PyTorch. It speeds up the whole pro
 
 - **Less code, full control**: a few lines take you from raw data to a trained model. Data loaders, model, optimizer, the current batch and training results can all be inspected or changed directly.
 - **No limits on PyTorch**: datasets, data loaders, models, losses, optimizers and schedulers are standard PyTorch objects. Anything PyTorch can do, you can still do directly.
-- **Works with any data**: images, segmentation masks, video, audio, tables, sequences or anything else. Every step, from finding items and reading inputs and targets to splitting and sampling, is a function you can replace. Ready-made functions cover the common cases.
+- **Works with any data**: images, segmentation masks, video, audio, tables, sequences or anything else. Every step, from finding items and reading inputs and targets to splitting and sampling, is a function you can replace. Ready-made functions cover the common cases: labels from folders, file names or tables, random or predefined splits.
+- **One setting per problem**: `task` sets the loss, target encoding and prediction decoding for classification, multi-label classification, regression or segmentation. A new kind of problem is a short class of your own.
 - **Well-designed transforms**: item transforms act on input and target together, so an image and its mask always get the same rotation or flip; batch transforms run on the GPU; train and validation have their own pipelines, with augmentation on training data only. Prediction reuses the validation pipeline.
 - **Flexible metrics**: plain functions and stateful metric objects such as TorchMetrics work out of the box, and are computed correctly over the whole validation set.
 - **Extensible training loop**: callbacks hook into eight stages of training and can stop it at any point, stateful models such as RNNs are reset automatically, and a custom training step only requires overriding a single method.
-- **Modern training techniques**: learning rate finder, one-cycle schedule, discriminative learning rates, layer freezing and fine-tuning, AdamW and mixed precision, alongside a live progress bar, class-balanced sampling, prediction decoding, model saving and loading, best-model checkpointing, early stopping and evaluation on a held-out test set.
+- **Modern training techniques**: learning rate finder, one-cycle schedule, discriminative learning rates, layer freezing and fine-tuning, AdamW and mixed precision, alongside a live progress bar, plots of batches, predictions and losses, class-balanced sampling, model saving and loading, best-model checkpointing, early stopping and evaluation on a held-out test set.
 
 ---
 
@@ -48,6 +49,7 @@ from torchvision.models import resnet34
 from nablum import Data, Learner, default_image_item_tfms, imagenet_norm
 
 data = Data("my_dataset", item_tfms=default_image_item_tfms, batch_tfms=imagenet_norm)
+data.show_batch()             # images with their labels
 
 model = resnet34(weights="DEFAULT")
 model.fc = nn.Linear(model.fc.in_features, len(data.train_ds.classes))   # new head for your classes
@@ -56,6 +58,7 @@ learn = Learner(model, data)
 lr = learn.lr_find()
 learn.fine_tune(5, lr)
 
+learn.show_results()          # targets next to predictions
 learn.predict("cat.jpg")      # ('cat', 0.97)
 learn.save("model.pth")
 ```
@@ -79,10 +82,11 @@ The head is the last child module, and models with an `encoder` (such as `segmen
 
 ```python
 from torchmetrics import F1Score
-from nablum import random_split, default_image_item_aug, balanced_sampler, SaveBest, EarlyStopping
+from nablum import Classification, random_split, default_image_item_aug, balanced_sampler, SaveBest, EarlyStopping
 
 data = Data("my_dataset",
             y=lambda p: p.name.split("_")[0],          # label from the file name
+            task=Classification(),                     # or MultiLabel, Regression, Segmentation, your own
             split=random_split(valid_pct=0.2, test_pct=0.1),  # one folder, random 70/20/10 split
             item_tfms=default_image_item_aug,          # augmentation on train only
             sampler=balanced_sampler)                  # rare classes sampled more often

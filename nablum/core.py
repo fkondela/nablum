@@ -1,11 +1,15 @@
 import copy
+import math
 import random
+import re
 from collections import Counter
 from itertools import islice
 from pathlib import Path
+import numpy as np
 import torch
 from torch import nn
-from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
+from torch.utils.data import Dataset, DataLoader, Subset, WeightedRandomSampler
+from torchvision import tv_tensors
 from torchvision.transforms import v2
 from timeit import default_timer as timer
 from PIL import Image
@@ -28,6 +32,10 @@ def open_image(p):
     return v2.ToDtype(torch.float32, scale=True)(v2.ToImage()(img))
 
 
+def show_image(ax, x):
+    ax.imshow(x.permute(1, 2, 0).clamp(0, 1))
+
+
 default_image_item_tfms = (
     v2.Compose([v2.Resize(224), v2.CenterCrop(224)]),
     v2.Compose([v2.Resize(224), v2.CenterCrop(224)]),
@@ -43,6 +51,27 @@ imagenet_norm = v2.Normalize(*IMAGENET_STATS)
 
 def parent_label(p):
     return p.parent.name
+
+
+def no_label(p):
+    return 0
+
+
+class regex_label:
+    def __init__(self, pattern):
+        self.pattern = pattern
+
+    def __call__(self, p):
+        return re.search(self.pattern, p.name).group(1)
+
+
+class col_reader:
+    def __init__(self, df, col, fn_col='image', delim=None):
+        values = df[col].str.split(delim) if delim else df[col]
+        self.values = dict(zip(df[fn_col], values))
+
+    def __call__(self, p):
+        return self.values[p.name]
 
 
 def folder_split(items):
@@ -66,6 +95,48 @@ def random_split(valid_pct=0.2, test_pct=0.0, seed=42):
     return split
 
 
+def col_split(df, col='split', fn_col='image'):
+    part = dict(zip(df[fn_col], df[col]))
+
+    def split(items):
+        train = [p for p in items if part.get(p.name) == 'train']
+        valid = [p for p in items if part.get(p.name) in ('valid', 'val')]
+        test = [p for p in items if part.get(p.name) == 'test']
+        return train, valid, test
+    return split
+
+
+def func_split(is_valid):
+    def split(items):
+        train = [p for p in items if not is_valid(p)]
+        valid = [p for p in items if is_valid(p)]
+        return train, valid
+    return split
+
+
+def file_split(fname):
+    names = set(Path(fname).read_text().splitlines())
+    return func_split(lambda p: p.name in names)
+
+
+def index_split(valid_idx):
+    valid_idx = set(valid_idx)
+
+    def split(items):
+        train = [p for i, p in enumerate(items) if i not in valid_idx]
+        valid = [p for i, p in enumerate(items) if i in valid_idx]
+        return train, valid
+    return split
+
+
+def mask_split(mask):
+    def split(items):
+        train = [p for p, is_valid in zip(items, mask) if not is_valid]
+        valid = [p for p, is_valid in zip(items, mask) if is_valid]
+        return train, valid
+    return split
+
+
 def balanced_sampler(ds):
     labels = [ds.y(p) for p in ds.items]
     counts = Counter(labels)
@@ -73,12 +144,17 @@ def balanced_sampler(ds):
     return WeightedRandomSampler(weights, num_samples=len(weights), replacement=True)
 
 
+def as_list(y):
+    return [y] if isinstance(y, str) else list(y)
+
+
 class ItemsDataset(Dataset):
-    def __init__(self, items, x, y, classes, item_tfms):
+    def __init__(self, items, x, y, task, item_tfms):
         self.items = items
         self.x = x
         self.y = y
-        self.classes = classes
+        self.task = task
+        self.classes = task.classes
         self.item_tfms = item_tfms
 
     def __len__(self):
@@ -86,9 +162,7 @@ class ItemsDataset(Dataset):
 
     def __getitem__(self, i):
         item = self.items[i]
-        x, y = self.x(item), self.y(item)
-        if self.classes is not None:
-            y = self.classes.index(y)
+        x, y = self.x(item), self.task.encode(self.y(item))
         if self.item_tfms:
             x, y = self.item_tfms(x, y)
         return x, y
@@ -96,8 +170,8 @@ class ItemsDataset(Dataset):
 
 class Data:
     def __init__(self, path, get_items=get_image_files, x=open_image, y=parent_label,
-                 item_tfms=None, batch_tfms=None, split=folder_split, categorize=True,
-                 batch_size=32, **dl_kwargs):
+                 item_tfms=None, batch_tfms=None, split=folder_split, task=None,
+                 batch_size=32, show_x=show_image, **dl_kwargs):
         self.path = path
         self.get_items = get_items
         self.x = x
@@ -105,12 +179,23 @@ class Data:
         self.item_tfms = item_tfms
         self.batch_tfms = batch_tfms
         self.split = split
-        self.categorize = categorize
+        self.task = task or Classification()
         self.batch_size = batch_size
+        self.show_x = show_x
         self.dl_kwargs = dl_kwargs
 
         self.make_datasets()
         self.make_dataloaders()
+
+    @classmethod
+    def from_dls(cls, train_dl, valid_dl, test_dl=None, task=None, classes=None, show_x=show_image):
+        data = cls.__new__(cls)
+        data.train_dl, data.valid_dl, data.test_dl = train_dl, valid_dl, test_dl
+        data.train_batch_tfms = data.valid_batch_tfms = None
+        data.task = task or Classification()
+        data.task.classes = classes
+        data.show_x = show_x
+        return data
 
     def make_datasets(self):
         items = self.get_items(self.path)
@@ -120,13 +205,13 @@ class Data:
         test_items = parts[2] if len(parts) > 2 else []
 
         all_items = train_items + valid_items + test_items
-        classes = sorted({self.y(p) for p in all_items}) if self.categorize else None
+        self.task.setup(self.y(p) for p in all_items)
 
         t = self.item_tfms
         train_item, valid_item = t if isinstance(t, tuple) else (t, t)
-        self.train_ds = ItemsDataset(train_items, self.x, self.y, classes, train_item)
-        self.valid_ds = ItemsDataset(valid_items, self.x, self.y, classes, valid_item)
-        self.test_ds = ItemsDataset(test_items, self.x, self.y, classes, valid_item) if test_items else None
+        self.train_ds = ItemsDataset(train_items, self.x, self.y, self.task, train_item)
+        self.valid_ds = ItemsDataset(valid_items, self.x, self.y, self.task, valid_item)
+        self.test_ds = ItemsDataset(test_items, self.x, self.y, self.task, valid_item) if test_items else None
 
         t = self.batch_tfms
         self.train_batch_tfms, self.valid_batch_tfms = t if isinstance(t, tuple) else (t, t)
@@ -136,11 +221,12 @@ class Data:
         for key in ('sampler', 'batch_sampler'):
             if callable(kwargs.get(key)):
                 kwargs[key] = kwargs[key](self.train_ds)
-        self.eval_kwargs = {k: v for k, v in kwargs.items() if k not in ('sampler', 'batch_sampler')}
+        self.eval_kwargs = {k: v for k, v in kwargs.items()
+                            if k not in ('sampler', 'batch_sampler', 'drop_last')}
 
         if 'batch_sampler' not in kwargs:
             kwargs['batch_size'] = self.batch_size
-            kwargs['shuffle'] = 'sampler' not in kwargs
+            kwargs['shuffle'] = kwargs.get('sampler') is None
 
         self.train_dl = DataLoader(dataset=self.train_ds, **kwargs)
         self.valid_dl = DataLoader(dataset=self.valid_ds, batch_size=self.batch_size,
@@ -148,9 +234,28 @@ class Data:
         self.test_dl = DataLoader(dataset=self.test_ds, batch_size=self.batch_size,
                                   shuffle=False, **self.eval_kwargs) if self.test_ds else None
 
-    def make_test_dl(self, items):
-        ds = ItemsDataset(items, self.x, self.y, self.train_ds.classes, self.valid_ds.item_tfms)
+    def make_test_dl(self, items, with_labels=True):
+        y, task = (self.y, self.task) if with_labels else (no_label, Task())
+        ds = ItemsDataset(items, self.x, y, task, self.valid_ds.item_tfms)
         return DataLoader(ds, batch_size=self.batch_size, shuffle=False, **self.eval_kwargs)
+
+    def show(self, ax, x, y, conf=None):
+        self.show_x(ax, x)
+        self.task.show_y(ax, y)
+        ax.text(0.5, -0.05, conf, transform=ax.transAxes, ha='center', va='top')
+        ax.axis('off')
+
+    def show_batch(self, n=9):
+        X, y = next(iter(self.train_dl))
+        n = min(n, len(X))
+        rows = math.ceil(n / 3)
+        fig, axes = plt.subplots(rows, 3, figsize=(9, 3 * rows), squeeze=False)
+        for ax in axes.flat:
+            ax.axis('off')
+        for ax, x, target in zip(axes.flat, X[:n], y[:n]):
+            self.show(ax, x, target)
+        plt.tight_layout()
+        plt.show()
 
 
 def body_head(model):
@@ -161,6 +266,12 @@ def body_head(model):
     if len(children) < 2:
         return [model]
     return [nn.ModuleList(children[:-1]), children[-1]]
+
+
+def set_seed(seed=42):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
 
 
 def to_device(b, device):
@@ -186,35 +297,101 @@ def accuracy(preds, y):
     return (preds.argmax(dim=1) == y).float().mean().item()
 
 
-def decode_class(out, classes):
-    probs = out.softmax(dim=0)
-    i = probs.argmax().item()
-    return (classes[i] if classes else i), probs[i].item()
+def accuracy_multi(preds, y, thresh=0.5):
+    return ((preds.sigmoid() > thresh) == y.bool()).float().mean().item()
 
 
-def decode_multilabel(out, classes, thresh=0.5):
-    probs = out.sigmoid()
-    return [classes[i] if classes else i for i, p in enumerate(probs) if p > thresh]
+class Task:
+    classes = None
+    loss_fn = None
+    metrics = ()
+
+    def setup(self, ys):
+        pass
+
+    def encode(self, y):
+        return y
+
+    def decode(self, out):
+        return out, None
+
+    def show_y(self, ax, y):
+        pass
 
 
-def decode_regression(out, classes):
-    return out.tolist()
+class Classification(Task):
+    loss_fn = nn.CrossEntropyLoss()
+    metrics = (accuracy,)
+
+    def setup(self, ys):
+        self.classes = sorted(set(ys))
+
+    def encode(self, y):
+        return self.classes.index(y)
+
+    def decode(self, out):
+        probs = out.softmax(dim=0)
+        i = probs.argmax().item()
+        return self.classes[i], round(probs[i].item(), 4)
+
+    def show_y(self, ax, y):
+        ax.set_title(str(self.classes[y]))
 
 
-def add_batch(b):
+class MultiLabel(Task):
+    loss_fn = nn.BCEWithLogitsLoss()
+    metrics = (accuracy_multi,)
+
+    def setup(self, ys):
+        self.classes = sorted({c for y in ys for c in as_list(y)})
+
+    def encode(self, y):
+        t = torch.zeros(len(self.classes))
+        for c in as_list(y):
+            t[self.classes.index(c)] = 1
+        return t
+
+    def decode(self, out):
+        found = [(c, p) for c, p in zip(self.classes, out.sigmoid().tolist()) if p > 0.5]
+        return [c for c, p in found], [round(p, 4) for c, p in found]
+
+    def show_y(self, ax, y):
+        ax.set_title(', '.join(str(c) for c, v in zip(self.classes, y) if v))
+
+
+class Regression(Task):
+    loss_fn = nn.MSELoss()
+
+    def encode(self, y):
+        return torch.as_tensor(y, dtype=torch.float32).reshape(-1)
+
+    def decode(self, out):
+        return out.tolist(), None
+
+    def show_y(self, ax, y):
+        ax.set_title(', '.join(f'{v:.2f}' for v in y.tolist()))
+
+
+class Segmentation(Task):
+    loss_fn = nn.CrossEntropyLoss()
+
+    def encode(self, y):
+        return tv_tensors.Mask(np.array(y), dtype=torch.long)
+
+    def decode(self, out):
+        probs = out.softmax(dim=0)
+        return probs.argmax(dim=0), round(probs.max(dim=0).values.mean().item(), 4)
+
+    def show_y(self, ax, y):
+        ax.imshow(y, alpha=0.4, cmap='tab20', vmin=0, vmax=19, interpolation='nearest')
+
+
+def nth(b, i):
     if isinstance(b, (list, tuple)):
-        return type(b)(add_batch(o) for o in b)
+        return type(b)(nth(o, i) for o in b)
     if isinstance(b, dict):
-        return {k: add_batch(v) for k, v in b.items()}
-    return b.unsqueeze(0) if torch.is_tensor(b) else b
-
-
-def first(b):
-    if isinstance(b, (list, tuple)):
-        return type(b)(first(o) for o in b)
-    if isinstance(b, dict):
-        return {k: first(v) for k, v in b.items()}
-    return b[0] if torch.is_tensor(b) else b
+        return {k: nth(v, i) for k, v in b.items()}
+    return b[i] if torch.is_tensor(b) else b
 
 
 def forever(dl):
@@ -276,6 +453,7 @@ class LRFinder:
         self.model_state = copy.deepcopy(learn.model.state_dict())
         self.opt_state = copy.deepcopy(learn.optimizer.state_dict())
         self.dl = learn.train_dl
+        self.n = len(learn.batch_losses)
         learn.train_dl = NBatches(self.dl, self.num_it)
         for g in learn.optimizer.param_groups:
             g['lr'] = self.start_lr
@@ -288,13 +466,14 @@ class LRFinder:
         self.lrs.append(self.sched.get_last_lr()[0])
         self.losses.append(loss)
         self.sched.step()
-        if i + 1 == self.num_it or loss > 4 * min(self.losses):
+        if i + 1 == self.num_it or loss > 4 * min(self.losses) or math.isnan(loss):
             raise CancelFit()
 
     def after_fit(self, learn):
         learn.model.load_state_dict(self.model_state)
         learn.optimizer.load_state_dict(self.opt_state)
         learn.train_dl = self.dl
+        del learn.batch_losses[self.n:]
 
 
 class OneCycle:
@@ -312,23 +491,24 @@ class OneCycle:
         self.sched.step()
 
 
-def is_better(metric, value, best):
+def is_better(metric, value, best, lower=None):
     if best is None:
         return True
-    if 'loss' in metric:
-        return value < best
-    return value > best
+    if lower is None:
+        lower = 'loss' in metric
+    return value < best if lower else value > best
 
 
 class SaveBest:
-    def __init__(self, metric='valid_loss', path='best.pth'):
+    def __init__(self, metric='valid_loss', path='best.pth', lower=None):
         self.metric = metric
         self.path = path
+        self.lower = lower
         self.best = None
 
     def after_epoch(self, learn):
         value = learn.results[self.metric][-1]
-        if is_better(self.metric, value, self.best):
+        if is_better(self.metric, value, self.best, self.lower):
             self.best = value
             learn.save(self.path)
 
@@ -338,15 +518,16 @@ class SaveBest:
 
 
 class EarlyStopping:
-    def __init__(self, metric='valid_loss', patience=3):
+    def __init__(self, metric='valid_loss', patience=3, lower=None):
         self.metric = metric
         self.patience = patience
+        self.lower = lower
         self.best = None
         self.wait = 0
 
     def after_epoch(self, learn):
         value = learn.results[self.metric][-1]
-        if is_better(self.metric, value, self.best):
+        if is_better(self.metric, value, self.best, self.lower):
             self.best = value
             self.wait = 0
         else:
@@ -356,8 +537,8 @@ class EarlyStopping:
 
 
 class Learner:
-    def __init__(self, model, data, loss_fn=nn.CrossEntropyLoss(), opt_fn=torch.optim.AdamW,
-                 lr=0.001, metrics=(accuracy,), cbs=(), decode=decode_class, device=None,
+    def __init__(self, model, data, loss_fn=None, opt_fn=torch.optim.AdamW,
+                 lr=0.001, metrics=None, cbs=(), device=None,
                  splitter=body_head, mixed_precision=False):
 
         if device is None:
@@ -373,14 +554,22 @@ class Learner:
         self.data = data
         self.train_dl, self.valid_dl = data.train_dl, data.valid_dl
         self.train_batch_tfms, self.valid_batch_tfms = data.train_batch_tfms, data.valid_batch_tfms
-        self.classes = data.train_ds.classes
+        self.classes = data.task.classes
+
+        if loss_fn is None:
+            loss_fn = data.task.loss_fn
+        if metrics is None:
+            metrics = data.task.metrics
 
         self.loss_fn = loss_fn
-        self.decode = decode
         self.opt_fn = opt_fn
         self.lr = lr
         self.groups = splitter(self.model)
-        self.optimizer = self.opt_fn([{'params': g.parameters()} for g in self.groups], lr=self.lr)
+        params = [list(g.parameters()) for g in self.groups]
+        known = {id(p) for ps in params for p in ps}
+        self.extra = [p for p in self.model.parameters() if id(p) not in known]
+        params[0] += self.extra
+        self.optimizer = self.opt_fn([{'params': ps} for ps in params], lr=self.lr)
 
         self.mixed_precision = mixed_precision and self.device == 'cuda'
         bf16 = self.mixed_precision and torch.cuda.is_bf16_supported()
@@ -393,6 +582,7 @@ class Learner:
                 m.to(self.device)
         self.columns = ['train_loss', 'valid_loss'] + [metric_name(m) for m in self.metrics]
         self.results = {c: [] for c in self.columns}
+        self.batch_losses = []
         self.cbs = [ProgressBar()] + list(cbs)
 
     def run_cbs(self, event):
@@ -425,6 +615,7 @@ class Learner:
         for X, y in self.train_dl:
             self.one_batch(X, y)
             train_loss += self.loss.item()
+            self.batch_losses.append(self.loss.item())
         return train_loss / len(self.train_dl)
 
     def get_preds(self, dl=None):
@@ -476,6 +667,8 @@ class Learner:
                 is_bn = isinstance(m, nn.modules.batchnorm._BatchNorm)
                 for p in m.parameters(recurse=False):
                     p.requires_grad_(is_bn)
+        for p in self.extra:
+            p.requires_grad_(False)
 
     def unfreeze(self):
         self.model.requires_grad_(True)
@@ -549,26 +742,61 @@ class Learner:
         plt.show()
         return suggestion
 
-    def predict(self, path):
-        ds = self.data.valid_ds
-        x = ds.x(path)
-        if ds.item_tfms:
-            x, _ = ds.item_tfms(x, None)
+    def predict(self, path, show=False):
+        one = not isinstance(path, (list, DataLoader))
+        if one:
+            path = [path]
+        if isinstance(path, list):
+            path = self.data.make_test_dl(path, with_labels=False)
 
-        self.model.eval()
-        with torch.inference_mode():
-            x = to_device(add_batch(x), self.device)
-            if self.valid_batch_tfms:
-                x, _ = self.valid_batch_tfms(x, None)
-            preds = self.model(x)
-            out = first(preds)
-        return self.decode(out, self.classes)
+        task, results = self.data.task, []
+        for X, y in path:
+            preds = to_device(self.get_preds([(X, y)])[0][0], 'cpu')
+            for i in range(len(y)):
+                answer, conf = task.decode(nth(preds, i))
+                if show:
+                    fig, ax = plt.subplots()
+                    self.data.show(ax, nth(X, i), task.encode(answer), conf)
+                    plt.show()
+                results.append((answer, conf))
+        return results[0] if one else results
+
+    def show_results(self, dl=None, n=4):
+        data, ds = self.data, (dl or self.valid_dl).dataset
+        idx = random.sample(range(len(ds)), min(n, len(ds)))
+        results = self.predict(DataLoader(Subset(ds, idx), batch_size=len(idx)))
+
+        fig, axes = plt.subplots(len(idx), 2, figsize=(6, 3 * len(idx)), squeeze=False)
+        fig.suptitle('target | prediction')
+        for (left, right), i, (answer, conf) in zip(axes, idx, results):
+            x, target = ds[i]
+            data.show(left, x, target)
+            data.show(right, x, data.task.encode(answer), conf)
+        plt.tight_layout()
+        plt.show()
 
     def save(self, path):
         torch.save(self.model.state_dict(), path)
 
     def load(self, path):
         self.model.load_state_dict(torch.load(path, map_location=self.device))
+
+    def plot_loss(self):
+        avg, smooth = 0, []
+        for i, loss in enumerate(self.batch_losses):
+            avg = 0.98 * avg + 0.02 * loss
+            smooth.append(avg / (1 - 0.98 ** (i + 1)))
+
+        valid = self.results['valid_loss']
+        n = len(self.train_dl)
+        ends = [n * (e + 1) for e in range(len(valid))]
+
+        plt.plot(smooth, label='train')
+        plt.plot(ends, valid, 'o-', label='valid')
+        plt.xlabel('batch')
+        plt.ylabel('loss')
+        plt.legend()
+        plt.show()
 
     def confusion_matrix(self, dl=None, **kwargs):
         all_preds, all_y = self.get_preds(dl)
